@@ -1,0 +1,16 @@
+{
+  "name": "feishu-cc",
+  "version": "0.1.0",
+  "description": "Drive every Claude Code window on your Mac from Feishu / Lark",
+  "type": "module",
+  "main": "bridge.mjs",
+  "scripts": {
+    "setup": "node setup.mjs",
+    "start": "./run.sh"
+  },
+  "engines": { "node": ">=18" },
+  "os": ["darwin"],
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/codesstar/feishu-cc.git" },
+  "keywords": ["feishu", "lark", "claude-code", "claude", "iterm", "bot", "remote"]
+}
