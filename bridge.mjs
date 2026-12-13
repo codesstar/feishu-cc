@@ -14,7 +14,7 @@ const HOME = os.homedir()
 const LAST_LS = path.join(STATE_DIR, 'last-ls.json')
 const POLL_MS = 3000
 const WATCH_MAX_MS = 6 * 3600 * 1000
-const REPLY_MAX = 1500
+const REPLY_MAX = 4000
 
 const log = (...a) => console.log(new Date().toISOString(), ...a)
 const STATE_TEXT = { idle: '空闲', busy: '运行中', permission: '等待权限确认', gone: '已关闭' }
@@ -22,7 +22,7 @@ const STATE_TEXT = { idle: '空闲', busy: '运行中', permission: '等待权�
 const seen = new Set()
 const queues = new Map() // paneId -> [{ text, msgId }]，msgId 是你那条飞书消息，引用它发 /push 能单独插队
 const watching = new Map() // paneId -> 正在等回复的任务
-const PENDING_MS = 60 * 60 * 1000
+const PENDING_MS = 10 * 60 * 1000
 let pending = { lines: [], at: 0 } // 主聊天里单独发的附件，跟下一条指令一起发
 
 const tag = (label) => `**【${label}】**`
@@ -122,7 +122,7 @@ function cmdLook(target, out) {
 
 const HELP = `**用法**（发 \`/help\` 随时看这份说明）
 - \`/ls\`：列出所有 Claude 会话和状态
-- \`/restart\`：重启转发程序，改完代码后用（排队中的消息会丢，提示里会说）
+- \`/restart\`：重启转发程序，改完代码后用（正在等的回复、排队中的消息会接着处理）
 - \`/network\`、\`/net\` 或 \`/网络\`：查当前出口 IP。不在美国时，助手和新开窗口会自动停用
 - \`序号 内容\`：比如 \`2 跑一下测试\`
 - \`窗口名 内容\`：名字写开头几个字就行，比如 \`云 拉下最新代码\`；匹配到多个时选名字最短的
@@ -406,7 +406,7 @@ function handle(ev) {
     const sess = ref && listClaudeSessions().find((x) => x.paneId === ref.paneId)
     if (!sess) {
       log('recv merge_forward（等引用）', ev.message_id)
-      return
+      return here('收到转发的聊天记录。**引用它**说一句话（比如「2 帮我看看这个」），才会连同你的话一起发给窗口；不引用就不会发。')
     }
     const block = messageBlock(ev.message_id)
     if (block.failed.length) here(`有附件没下载下来：\n${block.failed.join('\n')}`)
@@ -435,7 +435,7 @@ function handle(ev) {
     const fresh = Date.now() - pending.at < PENDING_MS
     const earlier = fresh ? pending.lines : []
     if (pending.lines.length) {
-      here(fresh ? `已带上你之前单独发的 ${pending.lines.length} 个附件。` : `你之前单独发的 ${pending.lines.length} 个附件超过 1 小时没用上，这次没带（文件还在 inbox 里）。`)
+      here(fresh ? `已带上你之前单独发的 ${pending.lines.length} 个附件。` : `你之前单独发的 ${pending.lines.length} 个附件超过 10 分钟没用上，这次没带（文件还在 inbox 里）。`)
     }
     pending = { lines: [], at: 0 }
     return [body, ...earlier, ...attachments].filter((x) => x && x.trim()).join('\n')
@@ -518,7 +518,7 @@ function handle(ev) {
   if (!text && attachments.length) {
     const keep = Date.now() - pending.at < PENDING_MS ? pending.lines : []
     pending = { lines: [...keep, ...attachments], at: Date.now() }
-    return here(`收到 ${pending.lines.length} 个附件，1 小时内发的下一条指令会带上它们。也可以在这条消息下面开话题，或者引用回复某个窗口的消息。`)
+    return here(`收到 ${pending.lines.length} 个附件，10 分钟内发的下一条指令会带上它们。也可以在这条消息下面开话题，或者引用回复某个窗口的消息。`)
   }
 
   // 第一个词是目标：序号或窗口名开头，多个目标用逗号隔开（1,3），后面是内容；带了附件时可以只写目标
@@ -610,6 +610,39 @@ function startReactions() {
   })
 }
 
+// 「正在等回复」和「排队中」写进文件：重启（/restart、改代码、崩溃、开关机）之后接着处理，不会漏回传
+const PENDING_FILE = path.join(STATE_DIR, 'pending.json')
+
+function savePending() {
+  const data = {
+    watching: [...watching.values()].map((w) => ({ paneId: w.sess.paneId, marker: w.marker, startedAt: w.startedAt })),
+    queues: [...queues].filter(([, q]) => q.length).map(([paneId, q]) => ({ paneId, items: q })),
+  }
+  fs.writeFileSync(PENDING_FILE, JSON.stringify(data))
+}
+
+function restorePending() {
+  let data
+  try {
+    data = JSON.parse(fs.readFileSync(PENDING_FILE, 'utf8'))
+  } catch {
+    return
+  }
+  const live = listClaudeSessions()
+  const find = (id) => live.find((s) => s.paneId === id)
+  for (const w of data.watching || []) {
+    const sess = find(w.paneId)
+    if (sess) watching.set(sess.paneId, { sess, marker: w.marker, startedAt: w.startedAt, permissionNotified: false })
+  }
+  for (const q of data.queues || []) if (find(q.paneId)) queues.set(q.paneId, q.items)
+  if (watching.size || queues.size) log('恢复了', watching.size, '个等回复的任务，', queues.size, '个窗口的排队')
+}
+
+process.on('SIGTERM', () => {
+  savePending()
+  process.exit(0)
+})
+
 // /restart：程序自己退出，由 run.sh 里的循环重新拉起来。排队和等回复的任务只在内存里，重启会丢，先说清楚
 const RESTART_FLAG = path.join(STATE_DIR, 'restart.json')
 
@@ -623,6 +656,7 @@ function cmdRestart(out, anchor) {
   out(`正在重启转发程序……${lost.length ? `\n注意：${lost.join('；')}。` : ''}`)
   fs.writeFileSync(RESTART_FLAG, JSON.stringify({ anchor, at: Date.now() }))
   log('restart requested')
+  savePending()
   setTimeout(() => process.exit(0), 500)
 }
 
@@ -634,6 +668,7 @@ try {
   fs.unlinkSync(RESTART_FLAG)
   if (Date.now() - f.at < 5 * 60 * 1000) sendToOwner('重启好了，新代码已生效。', f.anchor ? { anchor: f.anchor } : {})
 } catch {}
+restorePending()
 start()
 startReactions()
 // 后台每分钟查一次出口 IP；状态一变（正常⇄异常）就私信提醒
@@ -646,6 +681,7 @@ setInterval(() => {
   try {
     checkWatches()
     drainQueues()
+    savePending()
   } catch (e) {
     log('poll error', e)
   }
