@@ -643,17 +643,14 @@ process.on('SIGTERM', () => {
   process.exit(0)
 })
 
-// /restart：程序自己退出，由 run.sh 里的循环重新拉起来。排队和等回复的任务只在内存里，重启会丢，先说清楚
+// /restart：程序自己退出，由 run.sh 或后台服务重新拉起来。排队和等回复的任务已经存进文件，重启后接着处理
 const RESTART_FLAG = path.join(STATE_DIR, 'restart.json')
 
 function cmdRestart(out, anchor) {
   const queued = [...queues.values()].reduce((n, q) => n + q.length, 0)
   const waits = [...watching.values()].map((w) => w.sess.label)
-  const lost = [
-    queued ? `排队中的 ${queued} 条消息不会再发` : '',
-    waits.length ? `正在等回复的 ${waits.join('、')} 做完后不会自动回传，要自己 /see` : '',
-  ].filter(Boolean)
-  out(`正在重启转发程序……${lost.length ? `\n注意：${lost.join('；')}。` : ''}`)
+  const keep = [queued ? `${queued} 条排队消息` : '', waits.length ? `${waits.join('、')} 的回复` : ''].filter(Boolean)
+  out(`正在重启转发程序……${keep.length ? `\n${keep.join('、')}已经存下，重启后接着处理。` : ''}`)
   fs.writeFileSync(RESTART_FLAG, JSON.stringify({ anchor, at: Date.now() }))
   log('restart requested')
   savePending()
