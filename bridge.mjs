@@ -276,7 +276,7 @@ function dispatch(sess, text, force, insert = false, msgId = null) {
     queues.set(sess.paneId, q)
     return reply(`${tag(sess.label)} 正在忙，已排队（第 ${q.length} 条），它做完我再发。想插队就给你那条消息加个 Slap 表情。`, sess)
   }
-  deliver(sess, text, busy)
+  deliver(sess, text, busy, force)
 }
 
 // 把排队中的消息拿出来直接插队：onlyMsgId 指定时只插那一条，否则这个窗口排着的全插。返回插了几条
@@ -289,9 +289,15 @@ function pushQueued(sess, onlyMsgId = null) {
   return picked.length
 }
 
-async function deliver(sess, text, insert = false) {
-  // 开头加〔来自飞书〕：让窗口里的 Claude 知道你在飞书上看，需要你看的图片、文件它会主动发过来
-  text = `〔来自飞书〕${text}`
+async function deliver(sess, text, insert = false, raw = false) {
+  // 开头加〔来自飞书〕：让窗口里的 Claude 知道你在飞书上看（图片、文件要主动发过去）。
+  // 例外，原样发：斜杠命令（/compact 之类，加了前缀就不认了）和 /强制 的内容（权限确认框只认单独的 1、2）。
+  // 开头是 ! 会让 Claude Code 进入 shell 模式直接执行命令，不加前缀时也要拦住
+  if (raw || /^\s*\//.test(text)) {
+    if (/^\s*!/.test(text)) text = `飞书消息：${text}`
+  } else {
+    text = `〔来自飞书〕${text}`
+  }
   // 记下这一轮从哪开始，之后从这里往后找回复（输入前的安全处理在 agent.prepareInput 里）
   const marker = agent.turnMarker(readInfo(sess.pid))
   try {
