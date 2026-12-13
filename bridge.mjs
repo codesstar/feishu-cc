@@ -25,6 +25,7 @@ const STATE_TEXT = { idle: '空闲', busy: '运行中', permission: '等待权�
 const seen = new Set()
 const queues = new Map() // paneId -> [{ text, msgId }]，msgId 是你那条飞书消息，引用它发 /push 能单独插队
 const watching = new Map() // paneId -> 正在等回复的任务
+const asking = new Map() // paneId -> { id, questions }：Claude 出了选择题、在等你回答
 const PENDING_MS = 10 * 60 * 1000
 const FORWARD_WAIT_MS = 30 * 1000
 const pendingForwards = new Map() // 话题 id -> { timer, text }：话题里刚转发、在等你说话的聊天记录
@@ -108,7 +109,7 @@ function cmdList(out = reply) {
   const live = listClaudeSessions()
   saveLastLs(live)
   if (!live.length) return out('现在没有在跑的 Claude Code 会话。')
-  const lines = live.map((s, i) => `${i + 1}. ${s.label}　${STATE_TEXT[sessionState(s)]}`)
+  const lines = live.map((s, i) => `${i + 1}. ${s.label}　${asking.has(s.paneId) ? '等你回答选择题' : STATE_TEXT[sessionState(s)]}`)
   out(`**当前 Claude 会话**\n${lines.join('\n')}\n\n发 \`序号 内容\` 或 \`窗口名 内容\` 给某个会话发指令，引用回复带【窗口名】的消息也会发回那个窗口。`)
 }
 
@@ -267,6 +268,13 @@ const talkSafe = (ev, text) =>
 // 窗口正忙时默认排队，等它这一轮做完再发；insert 为 true（/push、/插队）时直接插进当前这一轮，
 // Claude Code 支持运行中输入，会在下一步间隙看到
 function dispatch(sess, text, force, insert = false, msgId = null) {
+  // Claude 在等你回答选择题：关掉选择界面，再把你的回答当普通消息发过去；这一轮原来的等待作废，按回答重新开始等
+  const q = asking.get(sess.paneId)
+  if (q) {
+    asking.delete(sess.paneId)
+    watching.delete(sess.paneId)
+    return void agent.answerQuestion(terminal, sess.paneId).then(() => deliver(sess, answerText(q, text), false, true))
+  }
   const state = sessionState(sess)
   if (state === 'gone') return reply(`${tag(sess.label)} 窗口已经关了。`, sess)
   if (state === 'permission' && !force) {
@@ -309,6 +317,22 @@ async function deliver(sess, text, insert = false, raw = false) {
   }
   watching.set(sess.paneId, { sess, marker, startedAt: Date.now(), permissionNotified: false })
   watchTranscript(sess.paneId)
+}
+
+// 选择题整理成一条飞书消息：问题、选项、怎么回答
+function formatQuestion(sess, q) {
+  const blocks = q.questions.map((x, qi) => {
+    const opts = (x.options || []).map((o, i) => `${i + 1}. ${o.label}${o.description ? `：${o.description}` : ''}`).join('\n')
+    return `${q.questions.length > 1 ? `**问题 ${qi + 1}${x.header ? ` · ${x.header}` : ''}**` : x.header ? `**${x.header}**` : ''}\n${x.question}${x.multiSelect ? '（可以多选）' : ''}\n${opts}`.trim()
+  })
+  return `${tag(sess.label)} 有问题等你回答：\n\n${blocks.join('\n\n')}\n\n回复这条消息：写序号，或者直接写你的想法。`
+}
+
+// 你对选择题的回答：纯数字换成对应的选项名（只有一道题时），别的原样
+function answerText(q, text) {
+  const m = text.trim().match(/^(\d+)$/)
+  const opts = q.questions.length === 1 ? q.questions[0].options || [] : []
+  return m && opts[Number(m[1]) - 1] ? `${opts[Number(m[1]) - 1].label}` : text
 }
 
 // 把这一轮的回复发回飞书：表格转列表（飞书不支持表格）；长的按大标题分成几条（最多 4 条）；
@@ -384,6 +408,13 @@ function unwatchTranscript(id) {
 function checkWatches(light = false) {
   for (const [id, w] of watching) {
     const { sess } = w
+    // Claude 出了选择题在等你：把问题和选项发到飞书（每道题只发一次）
+    const q = agent.pendingQuestion(w.marker)
+    if (q && w.askedId !== q.id) {
+      w.askedId = q.id
+      asking.set(id, q)
+      reply(formatQuestion(sess, q), sess)
+    } else if (!q && asking.has(id)) asking.delete(id) // 已经在电脑上答了
     const { done, reply: text } = agent.turnResult(w.marker, readInfo(sess.pid))
     if (done) {
       watching.delete(id)
