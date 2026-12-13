@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import { createHash } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
-import { listClaudeSessions, sessionState, sendToSession, readScreen, readInfo, openSession, setTabTitle, agent } from './lib/sessions.mjs'
+import { listClaudeSessions, sessionState, sendToSession, readScreen, readInfo, openSession, setTabTitle, agent, terminal } from './lib/sessions.mjs'
 import { shortPath } from './lib/dirs.mjs'
 import { ask, prewarm, listDir, dirExists, makeDir, ASSISTANT_ENABLED } from './lib/assistant.mjs'
 import { assertEgress, checkEgress, startEgressMonitor, egressSummary, EgressError } from './lib/egress.mjs'
@@ -370,7 +370,7 @@ function watchTranscript(id) {
   try {
     fileWatchers.set(id, fs.watch(tp, () => {
       clearTimeout(timer)
-      timer = setTimeout(checkWatches, 80)
+      timer = setTimeout(() => checkWatches(true), 80)
     }))
   } catch {}
 }
@@ -379,7 +379,9 @@ function unwatchTranscript(id) {
   fileWatchers.delete(id)
 }
 
-function checkWatches() {
+// light：对话记录一有写入就触发的快速检查，只看「这一轮结束了没」（读文件）；
+// 读屏判断「卡在权限确认」「窗口关了」比较慢，只在每 3 秒一次的定时检查里做
+function checkWatches(light = false) {
   for (const [id, w] of watching) {
     const { sess } = w
     const { done, reply: text } = agent.turnResult(w.marker, readInfo(sess.pid))
@@ -388,6 +390,7 @@ function checkWatches() {
       sendReplyBack(sess, text, w.startedAt)
       continue
     }
+    if (light) continue
     const state = sessionState(sess)
     if (state === 'gone') {
       watching.delete(id)
@@ -754,6 +757,8 @@ try {
   fs.unlinkSync(RESTART_FLAG)
   if (Date.now() - f.at < 5 * 60 * 1000) sendToOwner('重启好了，新代码已生效。', f.anchor ? { anchor: f.anchor } : {})
 } catch {}
+// 手动改的标签名：先取一次，之后每 30 秒后台刷新
+terminal.startOverrideRefresh()
 restorePending()
 start()
 startReactions()

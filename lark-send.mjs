@@ -55,7 +55,7 @@ try {
   claude = listClaudeSessions().find((s) => s.paneId === sess.id)
 } catch {}
 if (!claude || !isAncestor(claude.pid)) passthrough()
-label = claude.label
+label = sess.override || claude.label
 label ||= sess.override || sess.title || 'terminal'
 
 // 读出原文（支持 @相对路径 和 - 标准输入）
