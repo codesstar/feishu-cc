@@ -22,7 +22,7 @@ const STATE_TEXT = { idle: '空闲', busy: '运行中', permission: '等待权�
 const seen = new Set()
 const queues = new Map() // paneId -> [{ text, msgId }]，msgId 是你那条飞书消息，引用它发 /push 能单独插队
 const watching = new Map() // paneId -> 正在等回复的任务
-const PENDING_MS = 5 * 60 * 1000
+const PENDING_MS = 60 * 60 * 1000
 let pending = { lines: [], at: 0 } // 主聊天里单独发的附件，跟下一条指令一起发
 
 const tag = (label) => `**【${label}】**`
@@ -366,6 +366,11 @@ const stripTags = (s) =>
 function quotedBlock(ev) {
   const id = ev.reply_to
   if (!id || lookupSent(id) || assistantMsgs.has(id)) return null
+  return messageBlock(id)
+}
+
+// 取回一条消息的原文（含合并转发展开、附件下载），整理成一段要发给窗口的文字
+function messageBlock(id) {
   const m = fetchMessage(id)
   if (!m) return { text: '（引用了一条消息，但没取到原文）', failed: [] }
   // 转发里的图片、视频、文件也下载下来，用外层这条消息的 ID 就能下
@@ -395,9 +400,20 @@ function handle(ev) {
   const here = (md, sess) =>
     sendToOwner(md, { anchor: inThread ? ev.message_id : null, ...(sess ? { paneId: sess.paneId, label: sess.label } : {}) })
   // 合并转发（多条聊天记录）：自己不发给窗口，等你引用它说话时，连同你的话一起发
+  // 例外：在某个窗口的话题里转发，话题已经说明了发给谁，直接发过去
   if (ev.message_type === 'merge_forward') {
-    log('recv merge_forward（等引用）', ev.message_id)
-    return
+    const ref = inThread && (lookupSent(ev.root_id) || lookupSent(ev.reply_to))
+    const sess = ref && listClaudeSessions().find((x) => x.paneId === ref.paneId)
+    if (!sess) {
+      log('recv merge_forward（等引用）', ev.message_id)
+      return
+    }
+    const block = messageBlock(ev.message_id)
+    if (block.failed.length) here(`有附件没下载下来：\n${block.failed.join('\n')}`)
+    log('recv merge_forward（话题里，直接发）', sess.label)
+    setThread(sess.paneId, ev.message_id)
+    recordSent(ev.message_id, sess.paneId, sess.label)
+    return dispatch(sess, block.text.replace('（引用的转发内容', '（转发过来的内容'), false, false, ev.message_id)
   }
   if (!['text', 'post', 'image', 'file', 'audio', 'media'].includes(ev.message_type)) {
     return here(`这种消息（${ev.message_type}）还不支持，目前支持文字、图片、文件、语音、视频、合并转发。`)
@@ -416,7 +432,11 @@ function handle(ev) {
   if (failed.length) here(`有附件没下载下来：\n${failed.join('\n')}`)
   // 正文后面附上附件路径（包括之前单独发的、还没用掉的附件）
   const withAttachments = (body) => {
-    const earlier = Date.now() - pending.at < PENDING_MS ? pending.lines : []
+    const fresh = Date.now() - pending.at < PENDING_MS
+    const earlier = fresh ? pending.lines : []
+    if (pending.lines.length) {
+      here(fresh ? `已带上你之前单独发的 ${pending.lines.length} 个附件。` : `你之前单独发的 ${pending.lines.length} 个附件超过 1 小时没用上，这次没带（文件还在 inbox 里）。`)
+    }
     pending = { lines: [], at: 0 }
     return [body, ...earlier, ...attachments].filter((x) => x && x.trim()).join('\n')
   }
@@ -498,7 +518,7 @@ function handle(ev) {
   if (!text && attachments.length) {
     const keep = Date.now() - pending.at < PENDING_MS ? pending.lines : []
     pending = { lines: [...keep, ...attachments], at: Date.now() }
-    return here(`收到 ${pending.lines.length} 个附件，5 分钟内发的下一条指令会带上它们。也可以在这条消息下面开话题，或者引用回复某个窗口的消息。`)
+    return here(`收到 ${pending.lines.length} 个附件，1 小时内发的下一条指令会带上它们。也可以在这条消息下面开话题，或者引用回复某个窗口的消息。`)
   }
 
   // 第一个词是目标：序号或窗口名开头，多个目标用逗号隔开（1,3），后面是内容；带了附件时可以只写目标
