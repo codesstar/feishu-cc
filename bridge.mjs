@@ -17,6 +17,7 @@ const LAST_LS = path.join(STATE_DIR, 'last-ls.json')
 const POLL_MS = 3000
 const WATCH_MAX_MS = 6 * 3600 * 1000
 const REPLY_MAX = 4000
+const AUTO_ATTACH_FILES = Boolean(config.autoAttachFiles)
 
 const log = (...a) => console.log(new Date().toISOString(), ...a)
 const STATE_TEXT = { idle: '空闲', busy: '运行中', permission: '等待权限确认', gone: '已关闭' }
@@ -332,6 +333,13 @@ async function doSendReplyBack(sess, text, since = 0) {
     const head = i === 0 ? `${tag(sess.label)} 做完了${parts.length > 1 ? `（分 ${parts.length} 条）` : ''}：\n\n` : ''
     await sendToOwnerAsync(head + keepParagraphGaps(p), opts)
   }
+  if (AUTO_ATTACH_FILES) await attachMentionedFiles(sess, raw, since, opts)
+}
+
+// 【可选，默认关，config.autoAttachFiles】回复里提到的文件自动发过去。默认由窗口里的 Claude 自己用 lark-cli 发
+// （转接脚本会让它进对应的话题）；如果发现 Claude 经常漏发，打开这个选项由程序兜底：回复里写到、确实存在的文件
+// 跟在回复后面发，这一轮 Claude 已经自己发过的（按内容指纹比对）会跳过，不重复
+async function attachMentionedFiles(sess, raw, since, opts) {
   const { files, more } = mentionedFiles(raw, readInfo(sess.pid)?.cwd)
   // 这一轮里窗口自己已经用 lark-cli 发过的文件，不再发第二遍
   const already = filesSentSince(sess.paneId, since)

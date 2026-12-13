@@ -89,9 +89,14 @@ macOS + iTerm2, Claude Code, Node.js 18+, [lark-cli](https://github.com/larksuit
 | Proxy for Feishu traffic | `"larkProxy": "http://127.0.0.1:7890"` |
 | Fail-closed proxy for Claude started by feishu-cc | `"claudeProxy": "http://127.0.0.1:7890"` |
 | Egress country check before starting Claude | `"egress": { "enabled": true, "allowedCountries": ["US"] }` |
+| Auto-send files mentioned in the reply (default: Claude sends them itself; dedup by content hash) | `"autoAttachFiles": true` |
 | Skip permission prompts in new windows (not recommended) | `"claudeCmd": "claude --dangerously-skip-permissions"` |
 
 Send `/restart` in Feishu after editing. Data lives in `~/.feishu-cc/` (`state/`, `inbox/`).
+
+## Architecture
+
+See **[docs/architecture.md](docs/architecture.md)** (diagrams in Mermaid, Chinese).
 
 ## Extending
 
