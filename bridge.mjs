@@ -422,6 +422,13 @@ function checkWatches(light = false) {
       continue
     }
     if (light) continue
+    // 对话记录还在更新，说明它在干活，不用读屏；5 秒以上没动静才读屏看是不是卡在确认框上
+    const size = w.marker?.tp ? fs.statSync(w.marker.tp).size : 0
+    if (size !== w.lastSize) {
+      w.lastSize = size
+      w.lastChange = Date.now()
+    }
+    if (Date.now() - (w.lastChange || 0) < 5000) continue
     const state = sessionState(sess)
     if (state === 'gone') {
       watching.delete(id)
