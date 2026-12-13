@@ -1,12 +1,13 @@
 // 飞书 ⇄ iTerm 里的 Claude Code 会话
 import fs from 'node:fs'
+import { createHash } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
 import { listClaudeSessions, sessionState, sendToSession, readScreen, readInfo, openSession, setTabTitle, agent } from './lib/sessions.mjs'
 import { shortPath } from './lib/dirs.mjs'
 import { ask, prewarm, listDir, dirExists, makeDir, ASSISTANT_ENABLED } from './lib/assistant.mjs'
 import { assertEgress, checkEgress, startEgressMonitor, egressSummary, EgressError } from './lib/egress.mjs'
-import { consumeMessages, consumeEvents, sendToOwner, sendToOwnerAsync, sendFileToOwnerAsync, reactTo, fetchMessage, lookupSent, recordSent, setThread, rememberOwnerChat, OWNER_OPEN_ID, STATE_DIR } from './lib/feishu.mjs'
+import { consumeMessages, consumeEvents, sendToOwner, sendToOwnerAsync, sendFileToOwnerAsync, filesSentSince, reactTo, fetchMessage, lookupSent, recordSent, setThread, rememberOwnerChat, OWNER_OPEN_ID, STATE_DIR } from './lib/feishu.mjs'
 import { config, assertConfigured } from './lib/config.mjs'
 import { resolveAttachments } from './lib/media.mjs'
 import { splitForFeishu, tablesToLists, mentionedFiles } from './lib/format.mjs'
@@ -313,13 +314,13 @@ async function deliver(sess, text, insert = false, raw = false) {
 // 回复里提到的、确实存在的文件（图片、PDF、视频等）跟在后面发过去——「看哪个」由 Claude 在回复里决定，「送到」由程序保证。
 // 同一个窗口按顺序发，不同窗口互不等待；发送是异步的，不卡住程序
 const replyChains = new Map()
-function sendReplyBack(sess, text) {
+function sendReplyBack(sess, text, since = 0) {
   const prev = replyChains.get(sess.paneId) || Promise.resolve()
-  const next = prev.then(() => doSendReplyBack(sess, text)).catch((e) => log('回传出错', e))
+  const next = prev.then(() => doSendReplyBack(sess, text, since)).catch((e) => log('回传出错', e))
   replyChains.set(sess.paneId, next)
 }
 
-async function doSendReplyBack(sess, text) {
+async function doSendReplyBack(sess, text, since = 0) {
   let raw = text || '（这一轮没有文字回复）'
   if (raw.length > REPLY_MAX * 3) {
     raw = `${raw.slice(0, REPLY_MAX * 1.5)}\n\n……（中间太长省略了，回复这条消息发 \`/看\` 可以看屏幕）……\n\n${raw.slice(-REPLY_MAX * 1.5)}`
@@ -331,6 +332,17 @@ async function doSendReplyBack(sess, text) {
     await sendToOwnerAsync(`${head}\n\n${p}`, opts)
   }
   const { files, more } = mentionedFiles(raw, readInfo(sess.pid)?.cwd)
+  // 这一轮里窗口自己已经用 lark-cli 发过的文件，不再发第二遍
+  const already = filesSentSince(sess.paneId, since)
+  // 判断同一个文件：大小相同，并且内容指纹相同（改了名也认得出）；只有大小对得上时才算指纹，不多花时间
+  const sha1 = (f) => createHash('sha1').update(fs.readFileSync(f)).digest('hex')
+  const dup = (f) => {
+    const same = already.filter((r) => r.size === fs.statSync(f).size)
+    return same.length > 0 && (same.some((r) => r.file === path.basename(f) && !r.sha1) || same.some((r) => r.sha1 && r.sha1 === sha1(f)))
+  }
+  const skipped = files.filter(dup)
+  if (skipped.length) log('窗口已经自己发过，跳过', skipped.map((f) => path.basename(f)).join('、'))
+  files.splice(0, files.length, ...files.filter((f) => !dup(f)))
   const results = await Promise.all(files.map((f) => sendFileToOwnerAsync(f, opts).then((r) => ({ f, ...r }))))
   const failed = results.filter((r) => !r.ok).map((r) => `- ${shortPath(r.f)}（${r.reason}）`)
   const notes = [
@@ -364,7 +376,7 @@ function checkWatches() {
     const { done, reply: text } = agent.turnResult(w.marker, readInfo(sess.pid))
     if (done) {
       watching.delete(id)
-      sendReplyBack(sess, text)
+      sendReplyBack(sess, text, w.startedAt)
       continue
     }
     const state = sessionState(sess)

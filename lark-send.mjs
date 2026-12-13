@@ -2,6 +2,7 @@
 // 在终端窗口里用机器人私信你（owner）时，正文前加【窗口名】，并记下消息来自哪个窗口，
 // 这样你在飞书里引用这条消息回复，就能发回同一个窗口。其他调用原样放行
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { currentPane, listClaudeSessions } from './lib/sessions.mjs'
@@ -68,5 +69,13 @@ if (contentFlag) out.push(contentFlag, '-')
 const r = spawnSync(LARK_BIN, out, { input: prefixed ?? '', encoding: 'utf8', env: larkEnv(), maxBuffer: 64 * 1024 * 1024 })
 process.stdout.write(r.stdout || '')
 process.stderr.write(r.stderr || '')
-recordSent(extractMessageId(r.stdout), sess.id, label)
+// 发的是文件：把文件名、大小和内容指纹记下，转发程序回传时就不会再发一遍同一个文件（改了名也认得出）
+let fileInfo = null
+if (mediaFlag) {
+  try {
+    const fp = path.resolve(valueOf(mediaFlag))
+    fileInfo = { file: path.basename(fp), size: fs.statSync(fp).size, sha1: createHash('sha1').update(fs.readFileSync(fp)).digest('hex') }
+  } catch {}
+}
+recordSent(extractMessageId(r.stdout), sess.id, label, fileInfo)
 process.exit(r.status ?? 1)
