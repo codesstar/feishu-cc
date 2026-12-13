@@ -23,6 +23,8 @@ const seen = new Set()
 const queues = new Map() // paneId -> [{ text, msgId }]，msgId 是你那条飞书消息，引用它发 /push 能单独插队
 const watching = new Map() // paneId -> 正在等回复的任务
 const PENDING_MS = 10 * 60 * 1000
+const FORWARD_WAIT_MS = 30 * 1000
+const pendingForwards = new Map() // 话题 id -> { timer, text }：话题里刚转发、在等你说话的聊天记录
 let pending = { lines: [], at: 0 } // 主聊天里单独发的附件，跟下一条指令一起发
 
 const tag = (label) => `**【${label}】**`
@@ -288,6 +290,8 @@ function pushQueued(sess, onlyMsgId = null) {
 }
 
 async function deliver(sess, text, insert = false) {
+  // 开头加〔来自飞书〕：让窗口里的 Claude 知道你在飞书上看，需要你看的图片、文件它会主动发过来
+  text = `〔来自飞书〕${text}`
   // 记下这一轮从哪开始，之后从这里往后找回复（输入前的安全处理在 agent.prepareInput 里）
   const marker = agent.turnMarker(readInfo(sess.pid))
   try {
@@ -410,10 +414,18 @@ function handle(ev) {
     }
     const block = messageBlock(ev.message_id)
     if (block.failed.length) here(`有附件没下载下来：\n${block.failed.join('\n')}`)
-    log('recv merge_forward（话题里，直接发）', sess.label)
     setThread(sess.paneId, ev.message_id)
     recordSent(ev.message_id, sess.paneId, sess.label)
-    return dispatch(sess, block.text.replace('（引用的转发内容', '（转发过来的内容'), false, false, ev.message_id)
+    // 先等 30 秒：这段时间你在同一个话题里说了话，就和你的话合成一条发；没说就单独发
+    const fwd = block.text.replace('（引用的转发内容', '（转发过来的内容')
+    const timer = setTimeout(() => {
+      pendingForwards.delete(ev.thread_id)
+      log('话题里的转发 30 秒没等到你的话，单独发', sess.label)
+      dispatch(sess, fwd, false, false, ev.message_id)
+    }, FORWARD_WAIT_MS)
+    pendingForwards.set(ev.thread_id, { timer, text: fwd })
+    log('recv merge_forward（话题里，等你 30 秒）', sess.label)
+    return
   }
   if (!['text', 'post', 'image', 'file', 'audio', 'media'].includes(ev.message_type)) {
     return here(`这种消息（${ev.message_type}）还不支持，目前支持文字、图片、文件、语音、视频、合并转发。`)
@@ -508,7 +520,14 @@ function handle(ev) {
 
   // 引用回复 / 话题里：整段原样发回那个窗口
   if (ctx) {
-    const body = withAttachments(text)
+    let body = withAttachments(text)
+    // 这个话题里有一段刚转发、还在等你说话的聊天记录：合成一条发
+    const fwd = ev.thread_id && pendingForwards.get(ev.thread_id)
+    if (fwd) {
+      clearTimeout(fwd.timer)
+      pendingForwards.delete(ev.thread_id)
+      body = [body, fwd.text].filter(Boolean).join('\n\n')
+    }
     if (!body) return
     recordSent(ev.message_id, ctx.paneId, ctx.label)
     return dispatch(ctx, body, force, insert, ev.message_id)

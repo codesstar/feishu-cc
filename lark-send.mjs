@@ -22,8 +22,10 @@ function passthrough() {
 const isSend = args.includes('+messages-send') || args.includes('+messages-reply')
 const ownerChat = ownerChatId()
 const toOwner = Boolean(OWNER_OPEN_ID) && (valueOf('--user-id') === OWNER_OPEN_ID || (ownerChat && valueOf('--chat-id') === ownerChat))
+// 文字（--markdown / --text）加【窗口名】前缀；图片、文件、视频、语音不改内容，但同样进话题、同样记录来源窗口
 const contentFlag = ['--markdown', '--text'].find((f) => valueOf(f) !== undefined)
-if (!isSend || valueOf('--as') !== 'bot' || !toOwner || !contentFlag || args.includes('--dry-run')) passthrough()
+const mediaFlag = ['--image', '--file', '--video', '--audio'].find((f) => valueOf(f) !== undefined)
+if (!isSend || valueOf('--as') !== 'bot' || !toOwner || !(contentFlag || mediaFlag) || args.includes('--dry-run')) passthrough()
 
 let sess = null
 try {
@@ -38,15 +40,17 @@ try {
 label ||= sess.override || sess.title || 'terminal'
 
 // 读出原文（支持 @相对路径 和 - 标准输入）
-let body = valueOf(contentFlag)
-if (body === '-') body = fs.readFileSync(0, 'utf8')
-else if (body.startsWith('@')) body = fs.readFileSync(path.resolve(body.slice(1)), 'utf8')
-
-const prefixed = contentFlag === '--markdown' ? `**【${label}】**\n${body}` : `【${label}】${body}`
+let prefixed = null
+if (contentFlag) {
+  let body = valueOf(contentFlag)
+  if (body === '-') body = fs.readFileSync(0, 'utf8')
+  else if (body.startsWith('@')) body = fs.readFileSync(path.resolve(body.slice(1)), 'utf8')
+  prefixed = contentFlag === '--markdown' ? `**【${label}】**\n${body}` : `【${label}】${body}`
+}
 
 // 这个窗口绑定了飞书话题：新消息改成发进话题
 const anchor = args.includes('+messages-send') ? getThread(sess.id) : null
-const drop = anchor ? [contentFlag, '--user-id', '--chat-id'] : [contentFlag]
+const drop = [contentFlag, ...(anchor ? ['--user-id', '--chat-id'] : [])].filter(Boolean)
 
 // 去掉原来的内容参数（以及要改成话题回复时的收件人参数），内容改成从标准输入传
 const out = []
@@ -59,9 +63,9 @@ for (let i = 0; i < args.length; i++) {
   out.push(anchor && args[i] === '+messages-send' ? '+messages-reply' : args[i])
 }
 if (anchor) out.push('--message-id', anchor, '--reply-in-thread')
-out.push(contentFlag, '-')
+if (contentFlag) out.push(contentFlag, '-')
 
-const r = spawnSync(LARK_BIN, out, { input: prefixed, encoding: 'utf8', env: larkEnv(), maxBuffer: 64 * 1024 * 1024 })
+const r = spawnSync(LARK_BIN, out, { input: prefixed ?? '', encoding: 'utf8', env: larkEnv(), maxBuffer: 64 * 1024 * 1024 })
 process.stdout.write(r.stdout || '')
 process.stderr.write(r.stderr || '')
 recordSent(extractMessageId(r.stdout), sess.id, label)
