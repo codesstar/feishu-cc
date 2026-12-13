@@ -20,7 +20,7 @@ const REPLY_MAX = 4000
 const AUTO_ATTACH_FILES = Boolean(config.autoAttachFiles)
 
 const log = (...a) => console.log(new Date().toISOString(), ...a)
-const STATE_TEXT = { idle: '空闲', busy: '运行中', permission: '等待权限确认', gone: '已关闭' }
+const STATE_TEXT = { idle: '空闲', busy: '运行中', permission: '等待权限确认', question: '等你回答选择题', gone: '已关闭' }
 
 const seen = new Set()
 const queues = new Map() // paneId -> [{ text, msgId }]，msgId 是你那条飞书消息，引用它发 /push 能单独插队
@@ -269,7 +269,7 @@ const talkSafe = (ev, text) =>
 // Claude Code 支持运行中输入，会在下一步间隙看到
 function dispatch(sess, text, force, insert = false, msgId = null) {
   // Claude 在等你回答选择题：关掉选择界面，再把你的回答当普通消息发过去；这一轮原来的等待作废，按回答重新开始等
-  const q = asking.get(sess.paneId)
+  const q = asking.get(sess.paneId) || (sessionState(sess) === 'question' ? { questions: [] } : null)
   if (q) {
     asking.delete(sess.paneId)
     watching.delete(sess.paneId)
