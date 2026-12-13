@@ -7,7 +7,7 @@ import { listClaudeSessions, sessionState, sendToSession, readScreen, readInfo, 
 import { shortPath } from './lib/dirs.mjs'
 import { ask, prewarm, listDir, dirExists, makeDir, ASSISTANT_ENABLED } from './lib/assistant.mjs'
 import { assertEgress, checkEgress, startEgressMonitor, egressSummary, EgressError } from './lib/egress.mjs'
-import { consumeMessages, consumeEvents, sendToOwner, sendToOwnerAsync, sendFileToOwnerAsync, filesSentSince, reactTo, fetchMessage, lookupSent, recordSent, setThread, rememberOwnerChat, OWNER_OPEN_ID, STATE_DIR } from './lib/feishu.mjs'
+import { consumeMessages, consumeEvents, sendToOwner, sendToOwnerAsync, sendFileToOwnerAsync, sendCardToOwner, updateCard, filesSentSince, reactTo, fetchMessage, lookupSent, recordSent, setThread, rememberOwnerChat, OWNER_OPEN_ID, STATE_DIR } from './lib/feishu.mjs'
 import { config, assertConfigured } from './lib/config.mjs'
 import { resolveAttachments } from './lib/media.mjs'
 import { splitForFeishu, tablesToLists, mentionedFiles, keepParagraphGaps } from './lib/format.mjs'
@@ -328,6 +328,76 @@ function formatQuestion(sess, q) {
   return `${tag(sess.label)} 有问题等你回答：\n\n${blocks.join('\n\n')}\n\n回复这条消息：写序号，或者直接写你的想法。`
 }
 
+// 选择题做成卡片：每个选项一个按钮（按钮里直接带选项文字，程序重启过也认得），下面一个输入框写自己的想法。
+// 卡片发不出去就退回发文字（回复序号或一段话）
+function questionCard(sess, q) {
+  const els = []
+  q.questions.forEach((x, qi) => {
+    const title = [q.questions.length > 1 ? `问题 ${qi + 1}` : '', x.header].filter(Boolean).join(' · ')
+    els.push({ tag: 'markdown', content: `${title ? `**${title}**\n` : ''}${x.question}${x.multiSelect ? '（可以多选，选一个或者在下面写）' : ''}` })
+    for (const o of x.options || []) {
+      const label = q.questions.length > 1 ? `问题 ${qi + 1}：${o.label}` : o.label
+      els.push({
+        tag: 'button',
+        text: { tag: 'plain_text', content: o.label },
+        type: 'default',
+        width: 'fill',
+        behaviors: [{ type: 'callback', value: { kind: 'pick', label } }],
+      })
+      if (o.description) els.push({ tag: 'markdown', content: `<font color='grey'>${o.description}</font>`, text_size: 'notation' })
+    }
+  })
+  els.push({
+    tag: 'form',
+    name: 'f',
+    elements: [
+      { tag: 'input', name: 'text', placeholder: { tag: 'plain_text', content: '或者直接写你的想法' } },
+      { tag: 'button', name: 'submit', text: { tag: 'plain_text', content: '提交' }, type: 'primary', form_action_type: 'submit', behaviors: [{ type: 'callback', value: { kind: 'text' } }] },
+    ],
+  })
+  return { schema: '2.0', header: { title: { tag: 'plain_text', content: `【${sess.label}】有问题等你回答` }, template: 'blue' }, body: { elements: els } }
+}
+
+async function sendQuestion(sess, q) {
+  const id = await sendCardToOwner(questionCard(sess, q), { paneId: sess.paneId, label: sess.label })
+  if (!id) reply(formatQuestion(sess, q), sess)
+}
+
+// 点了卡片按钮 / 提交了输入框：把选择当作回答发给窗口，卡片改成「已回答」
+async function handleCardAction(ev) {
+  if (ev.operator_id !== OWNER_OPEN_ID) return
+  let value = {}
+  try {
+    value = JSON.parse(ev.action_value || '{}')
+  } catch {}
+  let form = {}
+  try {
+    form = JSON.parse(ev.form_value || '{}')
+  } catch {}
+  const answer = value.kind === 'pick' ? value.label : (form.text || '').trim()
+  if (!answer) return
+  const ref = lookupSent(ev.message_id)
+  const sess = ref && listClaudeSessions().find((x) => x.paneId === ref.paneId)
+  const done = (text, color) =>
+    updateCard(ev.token, { schema: '2.0', header: { title: { tag: 'plain_text', content: `【${ref?.label || '窗口'}】${text}` }, template: color }, body: { elements: [{ tag: 'markdown', content: `你的回答：**${answer}**` }] } })
+  if (!sess) return done('窗口已经关了，没发出去', 'grey')
+  // 已经答过了（在电脑上答了，或者点过别的按钮）：不再发
+  if (!asking.has(sess.paneId) && sessionState(sess) !== 'question') return done('这道题已经答过了', 'grey')
+  log('card answer', sess.label, answer)
+  dispatch(sess, answer)
+  done('已回答', 'green')
+}
+
+function startCardActions() {
+  const child = consumeEvents('card.action.trigger', (ev) => {
+    handleCardAction(ev).catch((e) => log('card error', e))
+  })
+  child.on('exit', (code) => {
+    log('card consume 退出', code, '，5 秒后重连')
+    setTimeout(startCardActions, 5000)
+  })
+}
+
 // 你对选择题的回答：纯数字换成对应的选项名（只有一道题时），别的原样
 function answerText(q, text) {
   const m = text.trim().match(/^(\d+)$/)
@@ -413,7 +483,7 @@ function checkWatches(light = false) {
     if (q && w.askedId !== q.id) {
       w.askedId = q.id
       asking.set(id, q)
-      reply(formatQuestion(sess, q), sess)
+      sendQuestion(sess, q)
     } else if (!q && asking.has(id)) asking.delete(id) // 已经在电脑上答了
     const { done, reply: text } = agent.turnResult(w.marker, readInfo(sess.pid))
     if (done) {
@@ -800,6 +870,7 @@ terminal.startOverrideRefresh()
 restorePending()
 start()
 startReactions()
+startCardActions()
 // 后台每分钟查一次出口 IP；状态一变（正常⇄异常）就私信提醒
 startEgressMonitor((r) => {
   log('egress changed', r.ok, r.reason)
