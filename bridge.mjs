@@ -10,7 +10,7 @@ import { assertEgress, checkEgress, startEgressMonitor, egressSummary, EgressErr
 import { consumeMessages, consumeEvents, sendToOwner, sendToOwnerAsync, sendFileToOwnerAsync, filesSentSince, reactTo, fetchMessage, lookupSent, recordSent, setThread, rememberOwnerChat, OWNER_OPEN_ID, STATE_DIR } from './lib/feishu.mjs'
 import { config, assertConfigured } from './lib/config.mjs'
 import { resolveAttachments } from './lib/media.mjs'
-import { splitForFeishu, tablesToLists, mentionedFiles } from './lib/format.mjs'
+import { splitForFeishu, tablesToLists, mentionedFiles, keepParagraphGaps } from './lib/format.mjs'
 
 const HOME = os.homedir()
 const LAST_LS = path.join(STATE_DIR, 'last-ls.json')
@@ -327,9 +327,10 @@ async function doSendReplyBack(sess, text, since = 0) {
   }
   const opts = { paneId: sess.paneId, label: sess.label }
   const parts = splitForFeishu(tablesToLists(raw))
+  // 只有第一条带【窗口名】；分条时后面几条不再重复标题，读起来更顺
   for (const [i, p] of parts.entries()) {
-    const head = i === 0 ? `${tag(sess.label)} 做完了${parts.length > 1 ? `（分 ${parts.length} 条）` : ''}：` : `${tag(sess.label)}（${i + 1}/${parts.length}）`
-    await sendToOwnerAsync(`${head}\n\n${p}`, opts)
+    const head = i === 0 ? `${tag(sess.label)} 做完了${parts.length > 1 ? `（分 ${parts.length} 条）` : ''}：\n\n` : ''
+    await sendToOwnerAsync(head + keepParagraphGaps(p), opts)
   }
   const { files, more } = mentionedFiles(raw, readInfo(sess.pid)?.cwd)
   // 这一轮里窗口自己已经用 lark-cli 发过的文件，不再发第二遍
