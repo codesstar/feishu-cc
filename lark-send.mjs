@@ -34,10 +34,28 @@ try {
 } catch {}
 if (!sess) passthrough()
 
+// 只给「这个标签页里的 Claude」发的消息加标签。从同一个标签页启动的其他程序（比如在终端里打开的别的 AI 应用）
+// 也会带着这个标签页的身份，不能把它们当成 Claude 窗口——顺着父进程往上找，能找到这个窗口的 claude 进程才算
+function isAncestor(pid) {
+  let cur = process.ppid
+  for (let i = 0; i < 30 && cur > 1; i++) {
+    if (cur === pid) return true
+    try {
+      cur = Number(spawnSync('ps', ['-o', 'ppid=', '-p', String(cur)], { encoding: 'utf8' }).stdout.trim())
+    } catch {
+      return false
+    }
+  }
+  return false
+}
+
 let label
+let claude = null
 try {
-  label = listClaudeSessions().find((s) => s.paneId === sess.id)?.label
+  claude = listClaudeSessions().find((s) => s.paneId === sess.id)
 } catch {}
+if (!claude || !isAncestor(claude.pid)) passthrough()
+label = claude.label
 label ||= sess.override || sess.title || 'terminal'
 
 // 读出原文（支持 @相对路径 和 - 标准输入）
