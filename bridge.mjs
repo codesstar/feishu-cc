@@ -6,9 +6,10 @@ import { listClaudeSessions, sessionState, sendToSession, readScreen, readInfo, 
 import { shortPath } from './lib/dirs.mjs'
 import { ask, prewarm, listDir, dirExists, makeDir, ASSISTANT_ENABLED } from './lib/assistant.mjs'
 import { assertEgress, checkEgress, startEgressMonitor, egressSummary, EgressError } from './lib/egress.mjs'
-import { consumeMessages, consumeEvents, sendToOwner, reactTo, fetchMessage, lookupSent, recordSent, setThread, rememberOwnerChat, OWNER_OPEN_ID, STATE_DIR } from './lib/feishu.mjs'
+import { consumeMessages, consumeEvents, sendToOwner, sendToOwnerAsync, sendFileToOwnerAsync, reactTo, fetchMessage, lookupSent, recordSent, setThread, rememberOwnerChat, OWNER_OPEN_ID, STATE_DIR } from './lib/feishu.mjs'
 import { config, assertConfigured } from './lib/config.mjs'
 import { resolveAttachments } from './lib/media.mjs'
+import { splitForFeishu, tablesToLists, mentionedFiles } from './lib/format.mjs'
 
 const HOME = os.homedir()
 const LAST_LS = path.join(STATE_DIR, 'last-ls.json')
@@ -290,14 +291,6 @@ function pushQueued(sess, onlyMsgId = null) {
 }
 
 async function deliver(sess, text, insert = false, raw = false) {
-  // 开头加〔来自飞书〕：让窗口里的 Claude 知道你在飞书上看（图片、文件要主动发过去）。
-  // 例外，原样发：斜杠命令（/compact 之类，加了前缀就不认了）和 /强制 的内容（权限确认框只认单独的 1、2）。
-  // 开头是 ! 会让 Claude Code 进入 shell 模式直接执行命令，不加前缀时也要拦住
-  if (raw || /^\s*\//.test(text)) {
-    if (/^\s*!/.test(text)) text = `飞书消息：${text}`
-  } else {
-    text = `〔来自飞书〕${text}`
-  }
   // 记下这一轮从哪开始，之后从这里往后找回复（输入前的安全处理在 agent.prepareInput 里）
   const marker = agent.turnMarker(readInfo(sess.pid))
   try {
@@ -313,6 +306,56 @@ async function deliver(sess, text, insert = false, raw = false) {
     if (watching.has(sess.paneId)) return
   }
   watching.set(sess.paneId, { sess, marker, startedAt: Date.now(), permissionNotified: false })
+  watchTranscript(sess.paneId)
+}
+
+// 把这一轮的回复发回飞书：表格转列表（飞书不支持表格）；长的按大标题分成几条（最多 4 条）；
+// 回复里提到的、确实存在的文件（图片、PDF、视频等）跟在后面发过去——「看哪个」由 Claude 在回复里决定，「送到」由程序保证。
+// 同一个窗口按顺序发，不同窗口互不等待；发送是异步的，不卡住程序
+const replyChains = new Map()
+function sendReplyBack(sess, text) {
+  const prev = replyChains.get(sess.paneId) || Promise.resolve()
+  const next = prev.then(() => doSendReplyBack(sess, text)).catch((e) => log('回传出错', e))
+  replyChains.set(sess.paneId, next)
+}
+
+async function doSendReplyBack(sess, text) {
+  let raw = text || '（这一轮没有文字回复）'
+  if (raw.length > REPLY_MAX * 3) {
+    raw = `${raw.slice(0, REPLY_MAX * 1.5)}\n\n……（中间太长省略了，回复这条消息发 \`/看\` 可以看屏幕）……\n\n${raw.slice(-REPLY_MAX * 1.5)}`
+  }
+  const opts = { paneId: sess.paneId, label: sess.label }
+  const parts = splitForFeishu(tablesToLists(raw))
+  for (const [i, p] of parts.entries()) {
+    const head = i === 0 ? `${tag(sess.label)} 做完了${parts.length > 1 ? `（分 ${parts.length} 条）` : ''}：` : `${tag(sess.label)}（${i + 1}/${parts.length}）`
+    await sendToOwnerAsync(`${head}\n\n${p}`, opts)
+  }
+  const { files, more } = mentionedFiles(raw, readInfo(sess.pid)?.cwd)
+  const results = await Promise.all(files.map((f) => sendFileToOwnerAsync(f, opts).then((r) => ({ f, ...r }))))
+  const failed = results.filter((r) => !r.ok).map((r) => `- ${shortPath(r.f)}（${r.reason}）`)
+  const notes = [
+    failed.length ? `这些文件没发过来：\n${failed.join('\n')}` : '',
+    more.length ? `还有 ${more.length} 个文件没发（一次最多 9 个）：\n${more.map((f) => `- ${shortPath(f)}`).join('\n')}` : '',
+  ].filter(Boolean)
+  if (notes.length) await sendToOwnerAsync(`${tag(sess.label)} ${notes.join('\n\n')}`, opts)
+}
+
+// 盯着正在等回复的窗口的对话记录：一有写入就马上检查，不用等每 3 秒一次的轮询
+const fileWatchers = new Map()
+function watchTranscript(id) {
+  const tp = watching.get(id)?.marker?.tp
+  if (!tp || fileWatchers.has(id)) return
+  let timer
+  try {
+    fileWatchers.set(id, fs.watch(tp, () => {
+      clearTimeout(timer)
+      timer = setTimeout(checkWatches, 80)
+    }))
+  } catch {}
+}
+function unwatchTranscript(id) {
+  fileWatchers.get(id)?.close()
+  fileWatchers.delete(id)
 }
 
 function checkWatches() {
@@ -321,13 +364,7 @@ function checkWatches() {
     const { done, reply: text } = agent.turnResult(w.marker, readInfo(sess.pid))
     if (done) {
       watching.delete(id)
-      let body = text || '（这一轮没有文字回复）'
-      if (body.length > REPLY_MAX) {
-        const tail = body.slice(-REPLY_MAX)
-        const cut = tail.indexOf('\n\n')
-        body = `……\n${cut > 0 && cut < 500 ? tail.slice(cut + 2) : tail}\n\n（回复太长，只发了结尾，回复这条消息发 \`/看\` 可以看屏幕）`
-      }
-      reply(`${tag(sess.label)} 做完了：\n\n${body}`, sess)
+      sendReplyBack(sess, text)
       continue
     }
     const state = sessionState(sess)
@@ -345,6 +382,9 @@ function checkWatches() {
       reply(`${tag(sess.label)} 6 小时还没做完，不再等它的回复了。`, sess)
     }
   }
+  // 记录路径晚拿到的（/clear 之后）补上监听；不再等待的窗口关掉监听
+  for (const id of watching.keys()) watchTranscript(id)
+  for (const id of [...fileWatchers.keys()]) if (!watching.has(id)) unwatchTranscript(id)
 }
 
 function drainQueues() {
@@ -657,7 +697,10 @@ function restorePending() {
   const find = (id) => live.find((s) => s.paneId === id)
   for (const w of data.watching || []) {
     const sess = find(w.paneId)
-    if (sess) watching.set(sess.paneId, { sess, marker: w.marker, startedAt: w.startedAt, permissionNotified: false })
+    if (sess) {
+      watching.set(sess.paneId, { sess, marker: w.marker, startedAt: w.startedAt, permissionNotified: false })
+      watchTranscript(sess.paneId)
+    }
   }
   for (const q of data.queues || []) if (find(q.paneId)) queues.set(q.paneId, q.items)
   if (watching.size || queues.size) log('恢复了', watching.size, '个等回复的任务，', queues.size, '个窗口的排队')
